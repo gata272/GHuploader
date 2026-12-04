@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// LiveContainer 環境でも動くよう、UIKit の UIDocumentPicker を asCopy=true で使う。
@@ -59,6 +60,17 @@ struct ContentView: View {
     @State private var lastUploadSha = UserDefaults.standard.string(forKey: "gh.lastUploadSha") ?? ""
     @State private var lastUploadAt = UserDefaults.standard.object(forKey: "gh.lastUploadAt") as? Date
     // リポジトリ一覧・折りたたみ
+    @State private var fullSync = false
+    @State private var jobs: [JobInfo] = []
+    @State private var jobsRunId: Int? = nil
+    @State private var logItem: LogItem? = nil
+    @State private var isLoadingLog = false
+
+    private struct LogItem: Identifiable {
+        let id = UUID()
+        let text: String
+    }
+
     @State private var myRepos: [(fullName: String, defaultBranch: String)] = []
     @State private var settingsExpanded = TokenStore.load().isEmpty
     @State private var createExpanded = false
@@ -230,6 +242,14 @@ struct ContentView: View {
                 Section {
                     if uploadExpanded {
                         TextField("コミットメッセージ", text: $commitMessage)
+                        if !files.isEmpty {
+                            Toggle("完全同期（ZIPに無いファイルを削除）", isOn: $fullSync)
+                            if fullSync {
+                                Text("削除・改名したファイルがリポジトリに残らないよう、ZIPに含まれないファイルを同じコミットで削除します。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                         Button {
                             Task { await upload() }
                         } label: {
@@ -350,6 +370,48 @@ struct ContentView: View {
                             }
                         }
 
+                        if let jobsRunId {
+                            Section("ジョブとステップ") {
+                                if jobs.isEmpty {
+                                    Text("取得中、またはジョブ情報がありません")
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                                ForEach(jobs) { job in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: job.conclusion == "failure" ? "xmark.circle.fill" : (job.conclusion == "success" ? "checkmark.circle.fill" : "clock.fill"))
+                                                .foregroundStyle(job.conclusion == "failure" ? Color.red : (job.conclusion == "success" ? Color.green : Color.orange))
+                                            Text(job.name)
+                                                .font(.subheadline.weight(.semibold))
+                                        }
+                                        ForEach(job.steps) { step in
+                                            HStack(spacing: 6) {
+                                                Image(systemName: stepIcon(step).name)
+                                                    .foregroundStyle(stepIcon(step).color)
+                                                    .font(.caption)
+                                                Text(step.name)
+                                                    .font(.caption)
+                                                    .fontWeight(step.conclusion == "failure" ? .bold : .regular)
+                                                    .foregroundStyle(step.conclusion == "failure" ? .red : .primary)
+                                            }
+                                            .padding(.leading, 22)
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                                if let run = runs.first(where: { $0.id == jobsRunId }),
+                                   run.status == "completed", run.conclusion != "success" {
+                                    Button {
+                                        Task { await fetchLog(for: jobsRunId) }
+                                    } label: {
+                                        Label(isLoadingLog ? "ログを取得中…" : "ログを表示", systemImage: "doc.text.magnifyingglass")
+                                    }
+                                    .disabled(isLoadingLog || token.isEmpty)
+                                }
+                            }
+                        }
+
                         Section("最近のビルド（タップで成果物を表示）") {
                             if runs.isEmpty {
                                 Text("まだ取得していません。「ビルド状況を確認」を押してください")
@@ -404,6 +466,31 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("ビルド状況")
+            .sheet(item: $logItem) { item in
+                NavigationStack {
+                    ScrollView {
+                        Text(item.text)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                    }
+                    .navigationTitle("ビルドログ")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("閉じる") { logItem = nil }
+                        }
+                        ToolbarItem(placement: .primaryAction) {
+                            Button {
+                                UIPasteboard.general.string = item.text
+                            } label: {
+                                Label("コピー", systemImage: "doc.on.doc")
+                            }
+                        }
+                    }
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -545,14 +632,17 @@ struct ContentView: View {
         defer { isBusy = false; progressText = "" }
         do {
             let client = GitHubClient(token: token)
-            let sha = try await client.uploadFiles(
+            let result = try await client.uploadFiles(
                 owner: target.owner, repo: target.repo,
                 branch: branch.isEmpty ? "main" : branch,
                 files: files,
                 message: commitMessage.isEmpty ? "Upload" : commitMessage,
+                deleteMissing: fullSync,
                 progress: { done, total in
                     Task { @MainActor in progressText = "\(done)/\(total) ファイルを送信中…" }
                 })
+            let sha = result.sha
+            let deletedCount = result.deletedCount
             // 今回のコミットを記録（ビルド照合用・アプリを閉じても残る）
             lastUploadRepo = repoText
             lastUploadSha = sha
@@ -565,7 +655,7 @@ struct ContentView: View {
             artifactRunId = nil
             selectedRunId = nil
             ipaURL = nil
-            status = "完了！コミット \(sha) で \(files.count) ファイルをアップロードしました。「ビルド」タブで今回のビルドを監視します"
+            status = "完了！コミット \(sha) で \(files.count) ファイルをアップロードしました\(deletedCount > 0 ? "（\(deletedCount) 件のファイルを削除）" : "")。「ビルド」タブで今回のビルドを監視します"
             isError = false
             selectedTab = 1
             startWatch()
@@ -605,6 +695,10 @@ struct ContentView: View {
                         } else {
                             watchStatus = "今回のビルドは終了しました: \(runConclusionText(m))"
                             watchFailed = true
+                            selectedRunId = m.id
+                            artifactRunId = m.id
+                            artifactList = []
+                            await loadJobs(for: m.id)
                         }
                         return
                     }
@@ -638,6 +732,11 @@ struct ContentView: View {
     private func selectRun(_ run: RunInfo) {
         selectedRunId = run.id
         ipaURL = nil
+        jobs = []
+        jobsRunId = nil
+        if run.status == "completed" {
+            Task { await loadJobs(for: run.id) }
+        }
         if run.status != "completed" {
             watchStatus = "このビルドはまだ完了していません（\(run.status)）"
             watchFailed = false
@@ -664,6 +763,49 @@ struct ContentView: View {
             }
         } catch {
             watchStatus = "成果物一覧の取得に失敗: \(error.localizedDescription)"
+            watchFailed = true
+        }
+    }
+
+    private func loadJobs(for runId: Int) async {
+        guard let target = parsedRepo else { return }
+        jobsRunId = runId
+        do {
+            jobs = try await GitHubClient(token: token).listJobs(owner: target.owner, repo: target.repo, runId: runId)
+        } catch {
+            jobs = []
+            watchStatus = "ジョブ情報の取得に失敗: \(error.localizedDescription)"
+            watchFailed = true
+        }
+    }
+
+    private func stepIcon(_ step: JobStepInfo) -> (name: String, color: Color) {
+        if step.status != "completed" { return ("clock.fill", .orange) }
+        switch step.conclusion {
+        case "success": return ("checkmark.circle.fill", .green)
+        case "failure": return ("xmark.circle.fill", .red)
+        case "skipped": return ("minus.circle.fill", .gray)
+        default: return ("questionmark.circle.fill", .gray)
+        }
+    }
+
+    private func fetchLog(for runId: Int) async {
+        guard let target = parsedRepo else { return }
+        isLoadingLog = true
+        defer { isLoadingLog = false }
+        do {
+            let data = try await GitHubClient(token: token).downloadRunLogs(owner: target.owner, repo: target.repo, runId: runId)
+            let entries = try ZipReader.extract(data: data, stripTopFolder: false)
+            var text = entries
+                .sorted { $0.path < $1.path }
+                .map { "=== \($0.path) ===\n" + (String(data: $0.data, encoding: .utf8) ?? "") }
+                .joined(separator: "\n")
+            if text.count > 300_000 {
+                text = "（ログが長いため、末尾のみ表示しています）\n" + String(text.suffix(300_000))
+            }
+            logItem = LogItem(text: text.isEmpty ? "（ログが空でした）" : text)
+        } catch {
+            watchStatus = "ログの取得に失敗: \(error.localizedDescription)"
             watchFailed = true
         }
     }

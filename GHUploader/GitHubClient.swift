@@ -36,11 +36,14 @@ struct GitHubClient {
         return json["login"] as? String ?? "?"
     }
 
-    /// files を1コミットで branch にアップロードする。戻り値はコミットSHA（短縮）。
+    /// files を1コミットで branch にアップロードする。
+    /// deleteMissing が true の場合、リポジトリにあって files に無いファイルを同じコミットで削除する（完全同期）。
+    /// 戻り値は（コミットSHA（短縮）, 削除したファイル数）。
     func uploadFiles(owner: String, repo: String, branch: String,
                        files: [(path: String, data: Data)],
                        message: String,
-                       progress: @escaping (Int, Int) -> Void) async throws -> String {
+                       deleteMissing: Bool = false,
+                       progress: @escaping (Int, Int) -> Void) async throws -> (sha: String, deletedCount: Int) {
         let base = "/repos/\(owner)/\(repo)"
         let encodedBranch = branch.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? branch
 
@@ -93,6 +96,24 @@ struct GitHubClient {
             treeItems.append(["path": file.path, "mode": "100644", "type": "blob", "sha": sha])
         }
 
+        // 完全同期: 既存ツリーにあってアップロード対象に無いファイルを削除する
+        var deletedCount = 0
+        if deleteMissing, let baseTree {
+            let existing = try await request(method: "GET", path: "\(base)/git/trees/\(baseTree)?recursive=1")
+            let entries = existing["tree"] as? [[String: Any]] ?? []
+            let uploadPaths = Set(files.map { $0.path })
+            for entry in entries {
+                guard (entry["type"] as? String) == "blob",
+                      let path = entry["path"] as? String,
+                      !uploadPaths.contains(path) else {
+                    continue
+                }
+                // sha に null を渡すとそのパスが削除される
+                treeItems.append(["path": path, "mode": "100644", "type": "blob", "sha": NSNull()])
+                deletedCount += 1
+            }
+        }
+
         // tree 作成
         var treeBody: [String: Any] = ["tree": treeItems]
         if let baseTree { treeBody["base_tree"] = baseTree }
@@ -115,7 +136,7 @@ struct GitHubClient {
         } else {
             _ = try await request(method: "POST", path: "\(base)/git/refs", body: ["ref": "refs/heads/\(branch)", "sha": commitSha])
         }
-        return String(commitSha.prefix(7))
+        return (String(commitSha.prefix(7)), deletedCount)
     }
 }
 
@@ -185,6 +206,51 @@ extension GitHubClient {
             throw GHError(message: "URLが不正です")
         }
         return try await ArtifactDownloader.download(url: url, token: token, progress: progress)
+    }
+}
+
+struct JobStepInfo: Identifiable {
+    let number: Int
+    let name: String
+    let status: String
+    let conclusion: String?
+    var id: Int { number }
+}
+
+struct JobInfo: Identifiable {
+    let id: Int
+    let name: String
+    let status: String
+    let conclusion: String?
+    let steps: [JobStepInfo]
+}
+
+extension GitHubClient {
+    /// 実行に属するジョブとステップの一覧（失敗箇所の特定用）
+    func listJobs(owner: String, repo: String, runId: Int) async throws -> [JobInfo] {
+        let json = try await request(method: "GET", path: "/repos/\(owner)/\(repo)/actions/runs/\(runId)/jobs?per_page=100")
+        let jobs = json["jobs"] as? [[String: Any]] ?? []
+        return jobs.map { j in
+            let steps = (j["steps"] as? [[String: Any]] ?? []).map { st in
+                JobStepInfo(number: st["number"] as? Int ?? 0,
+                            name: st["name"] as? String ?? "step",
+                            status: st["status"] as? String ?? "",
+                            conclusion: st["conclusion"] as? String)
+            }
+            return JobInfo(id: j["id"] as? Int ?? 0,
+                           name: j["name"] as? String ?? "job",
+                           status: j["status"] as? String ?? "",
+                           conclusion: j["conclusion"] as? String,
+                           steps: steps)
+        }
+    }
+
+    /// 実行ログ（ZIP形式）をダウンロードする
+    func downloadRunLogs(owner: String, repo: String, runId: Int) async throws -> Data {
+        guard let url = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/actions/runs/\(runId)/logs") else {
+            throw GHError(message: "URLが不正です")
+        }
+        return try await ArtifactDownloader.download(url: url, token: token, progress: nil)
     }
 }
 
